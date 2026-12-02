@@ -11,7 +11,9 @@ services:
   rabbitmq:
     ports: ["15672:15672"]
   api:
-    environment: { ALLOW_PRIVATE_TARGETS: "true" }
+    # The k6 script drives hundreds of requests/min from ONE user, which the rate limiter would (correctly) reject.
+    # Set RATE_LIMIT_ENABLED=true and raise the RATE_LIMIT_* values if you want the limiter in the measurement.
+    environment: { ALLOW_PRIVATE_TARGETS: "true", RATE_LIMIT_ENABLED: "${RATE_LIMIT_ENABLED:-false}" }
   scheduler:
     environment: { ALLOW_PRIVATE_TARGETS: "true", DB_POOL_SIZE: "10" }
   worker:

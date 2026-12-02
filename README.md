@@ -19,6 +19,7 @@ It is a learning project built to explore reliable distributed work processing; 
 - Run history, logs and per-job statistics; manual trigger, pause/resume, manual retry
 - Per-target-host circuit breaker (defers runs instead of dropping them) and optional completion webhook
 - Horizontally scalable scheduler and worker tiers; Prometheus metrics; Flyway-managed schema
+- Redis-backed rate limiting (per client IP for login/register, per user elsewhere) and a 10-second cache for the dashboard's status counts; both fail open if Redis is down
 
 ## Architecture
 
@@ -26,6 +27,7 @@ It is a learning project built to explore reliable distributed work processing; 
 flowchart LR
     UI[React UI] --> API[api-service<br/>REST + JWT]
     API --> PG[(PostgreSQL)]
+    API -.->|rate limits, stats cache<br/>fails open| RD[(Redis)]
     SCH[scheduler-service<br/>N replicas] -->|1. due jobs -> PENDING instances<br/>SKIP LOCKED| PG
     SCH -->|2. publish + confirm, mark QUEUED| MQ{{RabbitMQ}}
     MQ --> W[worker-service<br/>N replicas]
@@ -36,7 +38,7 @@ flowchart LR
 | Module | Responsibility |
 |---|---|
 | `chronos-common` | Entities, repositories, Flyway schema (single owner), lifecycle service, schedule calculator, SSRF guard, messaging topology |
-| `api-service` | Auth, owner-scoped job/instance/log/statistics endpoints |
+| `api-service` | Auth, owner-scoped job/instance/log/statistics endpoints, Redis rate limiter and analytics cache |
 | `scheduler-service` | Trigger (due jobs to instances), dispatcher (outbox to RabbitMQ), reaper and retention |
 | `worker-service` | RabbitMQ consumer, HTTP executor, circuit breaker, webhook notifier |
 | `ui` | React + Vite dashboard |
@@ -44,6 +46,7 @@ flowchart LR
 ## Reliability guarantees
 - **Transactional outbox:** the `job_instances` row *is* the outbox (`PENDING` to `QUEUED`). A job is never lost between the database and the broker.
 - **No double scheduling:** `SELECT ... FOR UPDATE SKIP LOCKED` gives each due job and pending instance to exactly one scheduler replica. No leader election or Redis lock.
+- **Redis is never needed for correctness:** it only holds rate-limit counters and a short-lived cache in `api-service`. Scheduling, claiming and retries run entirely on PostgreSQL, and if Redis goes down the API keeps serving (it just stops limiting and caching).
 - **Effectively-once execution:** delivery is at-least-once, and workers claim an instance with an atomic conditional UPDATE (`PENDING|QUEUED` to `RUNNING`), so duplicate deliveries are no-ops.
 - **Self-healing:** a reaper fails instances stuck in `RUNNING` and re-queues stale `QUEUED` ones.
 - **No lost updates:** statistics use atomic SQL counters; job edits use optimistic locking.
@@ -57,6 +60,7 @@ These are proven by integration tests against real PostgreSQL (see [Testing](#te
 - Every job, instance and log endpoint is scoped to the authenticated owner
 - **SSRF protection:** only http/https, no credentials in URLs, private/loopback/link-local (e.g. cloud metadata) targets blocked at creation and again before each call; redirects are not followed
 - Per-job request timeout and a 64 KB response cap
+- **Rate limiting (Redis, shared across API replicas):** per client IP for login (10/min) and register (5/min), per user for run-triggering calls (30/min), other writes (120/min) and reads (600/min). Over-limit requests get `429` with `Retry-After` and the standard error JSON. The client IP is the socket address, never `X-Forwarded-For` (callers could forge it); behind a trusted proxy set `server.forward-headers-strategy=framework`.
 
 ## Quick start (Docker)
 
@@ -97,7 +101,7 @@ To target `localhost` or private IPs during development, set `ALLOW_PRIVATE_TARG
 Requirements: JDK 21, Maven 3.9+, Node 22+, Docker (for tests and infrastructure).
 
 ```bash
-docker compose up -d postgres rabbitmq     # infrastructure only (add `ports:` mappings for 5432/5672 in an override file)
+docker compose up -d postgres rabbitmq redis   # infrastructure only (add `ports:` mappings for 5432/5672/6379 in an override file)
 export DB_PASSWORD=... RABBIT_PASSWORD=... JWT_SECRET=...   # same values as the containers
 mvn clean verify                           # build + all tests
 mvn -pl api-service spring-boot:run        # likewise scheduler-service (8081) and worker-service (8082)
@@ -116,6 +120,10 @@ All settings are environment variables (see `.env.example` and each `application
 | `ALLOW_PRIVATE_TARGETS` | `false` | Allow jobs to call private/loopback addresses (dev only) |
 | `WORKER_CONCURRENCY`, `WORKER_MAX_CONCURRENCY`, `WORKER_PREFETCH` | 4 / 8 / 10 | Threads and prefetch per worker replica |
 | `DB_POOL_SIZE` | 10 | Hikari pool per service |
+| `REDIS_HOST`, `REDIS_PORT`, `REDIS_TIMEOUT` | localhost / 6379 / 250ms | Redis for the API's limiter and cache (password: `SPRING_DATA_REDIS_PASSWORD`). Keep the timeout short: the client default is 60s |
+| `RATE_LIMIT_ENABLED`, `RATE_LIMIT_FAIL_OPEN` | true / true | Master switch; whether a Redis outage lets requests through (true) or rejects them (false) |
+| `RATE_LIMIT_LOGIN`, `_REGISTER`, `_TRIGGER`, `_WRITE`, `_READ` | 10 / 5 / 30 / 120 / 600 | Requests per minute per client (see Security) |
+| `ANALYTICS_CACHE_TTL_SECONDS` | 10 | Cache lifetime for status counts; 0 disables the cache |
 | `CHRONOS_RETENTION_DAYS` | 30 | Age at which terminal instances and logs are deleted |
 | `CHRONOS_SCHEDULER_BATCH_SIZE` | 100 | Rows locked per trigger/dispatch batch |
 
@@ -138,6 +146,7 @@ mvn clean verify        # needs Docker running (Testcontainers starts PostgreSQL
 ```
 - **Concurrency integration tests (real PostgreSQL):** exactly-one claim under 16 competing threads, disjoint `SKIP LOCKED` batches for concurrent schedulers and dispatchers, no lost counter updates under 50 concurrent completions, duplicate-result handling, durable retry with backoff.
 - **Executor tests (local HTTP server):** success, non-2xx, timeout, no redirects, response cap, SSRF block.
+- **Redis tests:** unit tests for the limiter, filter, cache and outage handling; an integration test (real Redis via Testcontainers, skipped without Docker) proving the limit holds exactly under 100 concurrent requests and that a counter that lost its expiry is repaired.
 - **Unit tests:** schedule calculation (cron, timezone, interval, once), URL validation, JWT, circuit breaker.
 
 CI (`.github/workflows/ci.yml`) runs the Maven build and the UI build on every push and pull request.
@@ -162,7 +171,9 @@ docker-compose.yml  full stack; docker-compose.bench.yml adds a load-test overla
 ## Known limitations
 - PostgreSQL is a single writer and the first bottleneck; see `docs/SCALING.md` for partitioning, PgBouncer and sharding as next steps.
 - Execution is at-least-once: if a worker dies after calling the target but before recording the result, the run is repeated. Targets should be idempotent.
-- Only HTTP(S) targets are supported; no DAGs or job dependencies; single tenant-per-user model with no quotas.
+- Only HTTP(S) targets are supported; no DAGs or job dependencies; single tenant-per-user model with no quotas on stored jobs (request rates are limited, see Security).
+- Rate limiting uses a fixed one-minute window, so a client can burst up to twice the limit across a window boundary. Login limits count every attempt, so many users behind one NAT share a bucket.
+- Status counts can be up to `ANALYTICS_CACHE_TTL_SECONDS` stale for changes made by the scheduler and workers; changes made through the API evict the cache immediately.
 - Performance figures are not published here until measured; run the benchmark and record your own.
 
 ## License

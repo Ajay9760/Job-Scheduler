@@ -22,10 +22,23 @@ services:
       interval: 10s
       retries: 10
 
+  # Ephemeral by design: only rate-limit counters and a 10s analytics cache live here, so no volume and no persistence.
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "volatile-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 10
+
   api:
     build: { context: ., dockerfile: api-service/Dockerfile }
-    depends_on: { postgres: { condition: service_healthy } }
+    # Redis is optional for the API (it fails open), so only Postgres gates startup.
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started }
     environment: &common
+      REDIS_HOST: redis   # only the API reads this; scheduler and worker ignore it
       DB_URL: jdbc:postgresql://postgres:5432/chronos
       DB_USERNAME: chronos
       DB_PASSWORD: ${DB_PASSWORD}

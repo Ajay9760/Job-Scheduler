@@ -1,5 +1,6 @@
 package com.example.chronos.api.service;
 
+import com.example.chronos.api.cache.AnalyticsCache;
 import com.example.chronos.api.dto.Dtos.*;
 import com.example.chronos.api.web.ApiException;
 import com.example.chronos.domain.Job;
@@ -23,6 +24,8 @@ import org.springframework.data.domain.Sort;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 /** Every method takes the caller; ownership is enforced here, never trusted from the request body. */
 @Service
@@ -38,13 +41,14 @@ public class JobService {
     private final JobInstanceRepository instances;
     private final JobLifecycleService lifecycle;
     private final UrlSafetyValidator urlValidator;
+    private final AnalyticsCache cache;
 
     public JobResponse create(Caller c, JobRequest r) {
         Job j = new Job();
         j.setCreatedBy(c.username());
         apply(j, r);
         j.setNextRunAt(lifecycle.firstRun(j));
-        return JobResponse.of(jobs.save(j));
+        return saved(jobs.save(j));
     }
 
     public JobResponse update(Caller c, Long id, JobRequest r) {
@@ -53,11 +57,13 @@ public class JobService {
         if (j.getStatus() == JobStatus.ACTIVE) {
             j.setNextRunAt(lifecycle.firstRun(j));
         }
-        return JobResponse.of(jobs.save(j));
+        return saved(jobs.save(j));
     }
 
     public void delete(Caller c, Long id) {
-        jobs.delete(owned(c, id));
+        Job j = owned(c, id);
+        jobs.delete(j);
+        evictCountsAfterCommit(j);
     }
 
     @Transactional(readOnly = true)
@@ -78,7 +84,7 @@ public class JobService {
             throw new ApiException(HttpStatus.CONFLICT, "Only ACTIVE jobs can be paused (status is " + j.getStatus() + ")");
         }
         j.setStatus(JobStatus.PAUSED);
-        return JobResponse.of(jobs.save(j));
+        return saved(jobs.save(j));
     }
 
     public JobResponse resume(Caller c, Long id) {
@@ -88,7 +94,7 @@ public class JobService {
         }
         j.setStatus(JobStatus.ACTIVE);
         j.setNextRunAt(lifecycle.firstRun(j)); // do not replay runs missed while paused
-        return JobResponse.of(jobs.save(j));
+        return saved(jobs.save(j));
     }
 
     public InstanceResponse trigger(Caller c, Long id) {
@@ -96,7 +102,9 @@ public class JobService {
         if (j.getStatus() == JobStatus.CANCELLED) {
             throw new ApiException(HttpStatus.CONFLICT, "Job is cancelled");
         }
-        return InstanceResponse.of(lifecycle.trigger(j));
+        InstanceResponse created = InstanceResponse.of(lifecycle.trigger(j));
+        evictCountsAfterCommit(j);
+        return created;
     }
 
     public InstanceResponse retryInstance(Caller c, Long instanceId) {
@@ -105,7 +113,9 @@ public class JobService {
         if (!i.getStatus().isTerminal() || i.getStatus() == InstanceStatus.SUCCESS) {
             throw new ApiException(HttpStatus.CONFLICT, "Only failed runs can be retried");
         }
-        return InstanceResponse.of(lifecycle.trigger(j));
+        InstanceResponse created = InstanceResponse.of(lifecycle.trigger(j));
+        evictCountsAfterCommit(j);
+        return created;
     }
 
     @Transactional(readOnly = true)
@@ -135,18 +145,53 @@ public class JobService {
         Job j = owned(c, jobId);
         long total = j.getTotalRuns();
         double rate = total == 0 ? 0 : (double) j.getSuccessfulRuns() / total;
+        // Ownership was checked by owned() above, which is what makes a cache entry keyed only by job id safe to read.
+        // Totals come straight from the job row (fresh); only the per-status GROUP BY is cached.
+        Map<String, Long> byStatus = cache.get(AnalyticsCache.jobInstanceCountsKey(jobId), AnalyticsCache.STATUS_COUNTS,
+                () -> toMap(instances.countByStatusForJob(jobId)));
         return new JobStatistics(j.getId(), total, j.getSuccessfulRuns(), j.getFailedRuns(), rate, j.getAvgDurationMs(),
-                j.getConsecutiveFailures(), j.getLastRunAt(), toMap(instances.countByStatusForJob(jobId)));
+                j.getConsecutiveFailures(), j.getLastRunAt(), byStatus);
     }
 
     @Transactional(readOnly = true)
     public Map<String, Long> jobStatusCounts(Caller c) {
-        return toMap(c.admin() ? jobs.countByStatusAll() : jobs.countByStatusForOwner(c.username()));
+        String scope = AnalyticsCache.scopeOf(c.username(), c.admin());
+        return cache.get(AnalyticsCache.jobCountsKey(scope), AnalyticsCache.STATUS_COUNTS,
+                () -> toMap(c.admin() ? jobs.countByStatusAll() : jobs.countByStatusForOwner(c.username())));
     }
 
     @Transactional(readOnly = true)
     public Map<String, Long> instanceStatusCounts(Caller c) {
-        return toMap(c.admin() ? instances.countByStatusAll() : instances.countByStatusForOwner(c.username()));
+        String scope = AnalyticsCache.scopeOf(c.username(), c.admin());
+        return cache.get(AnalyticsCache.instanceCountsKey(scope), AnalyticsCache.STATUS_COUNTS,
+                () -> toMap(c.admin() ? instances.countByStatusAll() : instances.countByStatusForOwner(c.username())));
+    }
+
+    private JobResponse saved(Job j) {
+        evictCountsAfterCommit(j);
+        return JobResponse.of(j);
+    }
+
+    /**
+     * Drops the cached counts this change can affect: the owner's, and the admin "all" view. Runs AFTER COMMIT;
+     * evicting earlier would let a concurrent reader re-cache the old numbers before the change is visible.
+     */
+    private void evictCountsAfterCommit(Job j) {
+        String owner = AnalyticsCache.scopeOf(j.getCreatedBy(), false);
+        String[] keys = {
+                AnalyticsCache.jobCountsKey(owner), AnalyticsCache.jobCountsKey("all"),
+                AnalyticsCache.instanceCountsKey(owner), AnalyticsCache.instanceCountsKey("all"),
+                AnalyticsCache.jobInstanceCountsKey(j.getId())};
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    cache.evict(keys);
+                }
+            });
+        } else {
+            cache.evict(keys);
+        }
     }
 
     private Job owned(Caller c, Long id) {

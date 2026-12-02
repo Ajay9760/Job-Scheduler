@@ -4,7 +4,7 @@
 
 | Tier | How to scale | Why it is safe |
 |---|---|---|
-| **api** | N stateless replicas behind a load balancer | JWT auth, no server session; all state in PostgreSQL |
+| **api** | N stateless replicas behind a load balancer | JWT auth, no server session; all state in PostgreSQL. Rate-limit counters live in Redis so the limit is shared by every replica; the status-count queries are cached there for 10s (both fail open) |
 | **scheduler** | N replicas (`--scale scheduler=N`) | `SELECT ... FOR UPDATE SKIP LOCKED` hands each due job / pending instance to exactly one replica; no leader election, no distributed lock |
 | **worker** | N replicas, plus `WORKER_CONCURRENCY` threads each | RabbitMQ competing consumers; the idempotent `PENDING/QUEUED -> RUNNING` conditional UPDATE means a duplicate delivery is a no-op |
 | **RabbitMQ** | Cluster / quorum queues | Messages are only a *hint*; the DB row is the source of truth, so a lost message is re-published after `requeueStaleQueued` |
@@ -27,7 +27,7 @@ reaper for stuck work, circuit breaker per target host, SSRF guard, batched rete
 
 ## Next steps if this had to grow 10-100x
 
-- Put **PgBouncer** in front of Postgres; add a **read replica** for the API's list/statistics queries.
+- Put **PgBouncer** in front of Postgres; add a **read replica** for the API's list/statistics queries (the dashboard's status counts are already cached in Redis for 10s; measure `chronos_cache_total` hit/miss in Prometheus before assuming it helps).
 - **Partition** `job_instances`/`job_logs` by time (drop old partitions instead of `DELETE`).
 - **Shard** the scheduler by `job_id % K` (each replica owns shards) to cut lock contention.
 - **Per-tenant rate limits / quotas** and priority queues in RabbitMQ.
